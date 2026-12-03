@@ -8,7 +8,8 @@
 #
 # The script runs the kit's .rb files, so it asks for confirmation first.
 # The seed files run against small stand-in classes that record what they
-# create; nothing is written to the database.
+# create; nothing is written to the database. The YAML is then written with
+# the same code Dradis uses when downloading a kit.
 #
 # Copyright (C) 2026 Security Roots Ltd.
 #
@@ -32,146 +33,150 @@
 # USAGE:
 # scp the script and the kit to /opt/dradispro/dradispro/current/, then run the following as dradispro:
 # $ cd /opt/dradispro/dradispro/current/
-# $ bundle exec ruby convert_kit_to_yaml.rb <old_kit.zip> [<new_kit.zip>]
+# $ RAILS_ENV=production bundle exec rails runner convert_kit_to_yaml.rb <old_kit.zip> [<new_kit.zip>]
 #
 # This creates <old_kit>-yaml.zip (or <new_kit.zip>), ready to upload in
 # Templates > Kit Upload. Files other than the .rb seeds are copied unchanged.
+#
+# Requires a Dradis Pro version that imports YAML kits.
 
-require 'fileutils'
-require 'tmpdir'
-require 'yaml'
-require 'zip'
-
-# -- Stand-ins for the classes the seed files call ----------------------------
-
-Record = Struct.new(:id, :name) do
-  def try(method) = public_send(method)
+unless defined?(Dradis::Pro::Rules::Rule::YAML_TYPES) && ReportTemplateProperties.method_defined?(:to_kit_yaml)
+  abort 'This Dradis version does not support YAML kits. Upgrade Dradis before converting kits.'
 end
 
-class ReportTemplateProperties
-  def self.create_from_hash!(options) = $seed[:rtp] = options
-
-  # Mappings find their template by title, which defaults to the template
-  # file name without its extension.
-  def self.find_by(title: nil, template_file: nil)
-    $seed[:rtp_title] = title || File.basename(template_file, '.*')
-    Record.new(0)
+# Stand-ins for the classes the seed files call. Seed files are loaded inside
+# this module, so `Mapping`, `Dradis::Pro::Rules::...` etc. resolve to these
+# classes instead of the real models.
+module KitSeeds
+  Record = Struct.new(:id, :name) do
+    def try(method) = public_send(method)
   end
 
-  def self.find_by_title(title) = find_by(title: title)
-end
+  def self.reset! = @data = { mappings: [], rules: [] }
 
-class Mapping
-  def self.create(component:, source:, **)
-    raise 'Mapping.create called before looking up its report template' unless $seed[:rtp_title]
+  def self.data = @data
 
-    mapping = { 'rtp_title' => $seed[:rtp_title], 'component' => component, 'source' => source, 'fields' => [] }
-    $seed[:mappings] << mapping
-    # The mapping itself is its id, so MappingField.create(mapping_id: mapping1.id) gets it back.
-    Record.new(mapping)
+  class ReportTemplateProperties
+    def self.create_from_hash!(options) = KitSeeds.data[:rtp] = options
+
+    # Mappings find their template by title, which defaults to the template
+    # file name without its extension.
+    def self.find_by(title: nil, template_file: nil)
+      KitSeeds.data[:rtp_title] = title || File.basename(template_file, '.*')
+      Record.new(0)
+    end
+
+    def self.find_by_title(title) = find_by(title: title)
   end
 
-  singleton_class.alias_method :create!, :create
-end
+  class Mapping
+    def self.create(component:, source:, **)
+      rtp_title = KitSeeds.data[:rtp_title] || raise('Mapping.create called before looking up its report template')
+      mapping = { 'rtp_title' => rtp_title, 'component' => component.to_s, 'source' => source.to_s, 'fields' => [] }
+      KitSeeds.data[:mappings] << mapping
+      # The mapping itself is its id, so MappingField.create(mapping_id: mapping1.id) gets it back.
+      Record.new(mapping)
+    end
 
-class MappingField
-  # mapping_id is either a Mapping created above or, in kits exported with
-  # older scripts, a number from the source instance. In that case the field
-  # belongs to the latest mapping.
-  def self.create(mapping_id:, source_field:, destination_field:, content:)
-    mapping = mapping_id.is_a?(Hash) ? mapping_id : $seed[:mappings].last
-    mapping['fields'] << { 'source_field' => source_field, 'destination_field' => destination_field, 'content' => content }
+    singleton_class.alias_method :create!, :create
   end
 
-  singleton_class.alias_method :create!, :create
-end
+  class MappingField
+    # mapping_id is either a Mapping created above or, in kits exported with
+    # older scripts, a number from the source instance. In that case the field
+    # belongs to the latest mapping.
+    def self.create(mapping_id:, source_field:, destination_field:, content:)
+      mapping = mapping_id.is_a?(Hash) ? mapping_id : KitSeeds.data[:mappings].last
+      mapping['fields'] << { 'source_field' => source_field, 'destination_field' => destination_field, 'content' => content }
+    end
 
-class Project
-  def self.last = new
+    singleton_class.alias_method :create!, :create
+  end
 
-  def tags = self
+  # Some old kits read tag names from the sample project:
+  #   Project.last.tags.find_by(name: '!d62728_high').try(:name)
+  class Project
+    def self.last = new
 
-  def find_by(name:) = Record.new(0, name)
-end
+    def tags = self
 
-module Dradis; module Pro; module Rules
-  TYPES = {
-    'Rules' => { 'AndRule' => 'and', 'OrRule' => 'or' },
-    'Conditions' => { 'FieldCondition' => 'field', 'MatchAllCondition' => 'match_all' },
-    'Actions' => {
-      'ChangeValueAction' => 'change_value', 'DiscardAction' => 'discard', 'FindMatchAction' => 'find_match',
-      'SwapBodyAction' => 'swap_body', 'SwapUuidAction' => 'swap_uuid', 'TagAction' => 'tag'
-    }
-  }.freeze
+    def find_by(name:) = Record.new(0, name)
+  end
 
-  TYPES.each do |namespace, classes|
-    mod = const_set(namespace, Module.new)
-    classes.each do |class_name, type|
-      mod.const_set(class_name, Class.new do
+  # One stand-in per Rules Engine class that kits can create, taken from the
+  # list Dradis accepts when importing rules_seed.yml.
+  Dradis::Pro::Rules::Rule::YAML_TYPES.each do |kind, types|
+    types.each do |type, class_name|
+      *namespaces, class_basename = class_name.split('::')
+      parent = namespaces.inject(self) do |mod, ns|
+        mod.const_defined?(ns, false) ? mod.const_get(ns, false) : mod.const_set(ns, Module.new)
+      end
+
+      parent.const_set(class_basename, Class.new do
         define_singleton_method(:where) { |*| [] }
         define_singleton_method(:create!) do |name: nil, rule: nil, properties: {}|
-          if namespace == 'Rules'
-            ($seed[:rules] << { 'name' => name, 'type' => type }).last
+          if kind == :rule
+            (KitSeeds.data[:rules] << { 'name' => name, 'type' => type }).last
           else
             item = { 'type' => type }
-            item['properties'] = properties unless properties.empty?
-            (rule[namespace.downcase] ||= []) << item
+            item['properties'] = properties.deep_stringify_keys.transform_values { |v| v.is_a?(Symbol) ? v.to_s : v } if properties.present?
+            (rule["#{kind}s"] ||= []) << item
           end
         end
       end)
     end
   end
-end; end; end
+end
 
-# -- Conversion ---------------------------------------------------------------
+REPORT_SEED = %r{\Akit/templates/reports/(excel|html_export|word)/([^/]+)\.rb\z}
 
-def stringify(value)
+# Hand-written seeds sometimes use symbols (`type: :string`), which
+# YAML.safe_load rejects. Keys stay as they are.
+def symbol_values_to_strings(value)
   case value
-  when Array then value.map { |v| stringify(v) }
-  when Hash then value.to_h { |k, v| [k.to_s, stringify(v)] }
+  when Hash then value.transform_values { |v| symbol_values_to_strings(v) }
+  when Array then value.map { |v| symbol_values_to_strings(v) }
   when Symbol then value.to_s
   else value
   end
 end
 
-def fields(list)
-  (list || []).map { |f| { 'name' => f[:name], 'type' => f[:type], 'values' => f[:values] } }
+# Builds the template properties YAML with the same code Dradis uses when
+# downloading a kit (ReportTemplateProperties#to_kit_yaml).
+def template_properties_yaml(options, template_file)
+  options = { content_block_fields: {}, document_properties: [], evidence_fields: [], issue_fields: [] }.merge(symbol_values_to_strings(options))
+  options[:sort_fields] ||= [options[:sort_field]].compact
+  options.delete(:sort_field)
+  # Older kits stored Text fields with allowed values as type 'string'; Dradis
+  # converts those to list fields on import, and the field list needs them
+  # converted before it can be built.
+  attrs = ReportTemplateProperties.send(:convert_legacy_string_fields, options.except(:definition_file))
+
+  ReportTemplateProperties.new(attrs.merge(template_file: template_file)).to_kit_yaml
 end
 
 # Runs one seed file and returns its YAML.
-def convert_seed(path, name)
-  $seed = { mappings: [], rules: [] }
-  load path
+def convert_seed(dir, name)
+  KitSeeds.reset!
+  load File.join(dir, name), KitSeeds
 
-  data =
-    case name
-    when 'kit/mappings_seed.rb' then $seed[:mappings]
-    when 'kit/rules_seed.rb' then $seed[:rules]
-    when %r{\Akit/templates/reports/(excel|html_export|word)/([^/]+)\.rb\z}
-      plugin, basename = Regexp.last_match.captures
-      rtp = $seed[:rtp] || raise('no ReportTemplateProperties.create_from_hash! call')
-      {
-        # Dradis appends the template extension, which is '.html.erb' for HTML templates.
-        'definition_file' => plugin == 'html_export' ? basename.delete_suffix('.html') : basename,
-        'plugin_name' => rtp[:plugin_name],
-        'title' => rtp[:title],
-        'document_properties' => rtp[:document_properties] || [],
-        'evidence_fields' => fields(rtp[:evidence_fields]),
-        'issue_fields' => fields(rtp[:issue_fields]),
-        'content_block_fields' => (rtp[:content_block_fields] || {}).transform_values { |list| fields(list) },
-        'sort_fields' => rtp[:sort_fields] || [rtp[:sort_field]].compact
-      }.compact
-    else
-      raise "not a kit seed file; remove it from the kit or convert it by hand"
-    end
+  case name
+  when 'kit/mappings_seed.rb' then KitSeeds.data[:mappings].to_yaml
+  when 'kit/rules_seed.rb' then KitSeeds.data[:rules].to_yaml
+  when REPORT_SEED
+    plugin, basename = Regexp.last_match.captures
+    options = KitSeeds.data[:rtp] || raise('no ReportTemplateProperties.create_from_hash! call')
+    template = Dir[File.join(dir, 'kit', 'templates', 'reports', plugin, "#{basename}.*")].reject { |f| f.end_with?('.rb') }.first
+    raise 'the report template file it belongs to is missing from the kit' unless template
 
-  yaml = stringify(data).to_yaml
-  YAML.safe_load(yaml) # Dradis reads kits with safe_load
-  yaml
+    template_properties_yaml(options, File.basename(template))
+  else
+    raise 'not a kit seed file; remove it from the kit or convert it by hand'
+  end
 end
 
 if ARGV.empty? || ARGV.size > 2
-  puts "Usage:\n\tbundle exec ruby #{$0} <old_kit.zip> [<new_kit.zip>]"
+  puts "Usage:\n\tRAILS_ENV=production bundle exec rails runner #{$0} <old_kit.zip> [<new_kit.zip>]"
   exit 1
 end
 
@@ -210,7 +215,9 @@ Dir.mktmpdir do |dir|
     abort 'Conversion cancelled.' unless $stdin.gets&.strip == 'yes'
 
     seeds.each do |name|
-      converted[name] = convert_seed(File.join(dir, name), name)
+      yaml = convert_seed(dir, name)
+      YAML.safe_load(yaml) # Dradis reads kits with safe_load
+      converted[name] = yaml
     rescue StandardError, ScriptError => e
       abort "Could not convert #{name}: #{e.message}"
     end
