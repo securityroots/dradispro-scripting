@@ -67,18 +67,19 @@ class Mapping
 
     mapping = { 'rtp_title' => $seed[:rtp_title], 'component' => component, 'source' => source, 'fields' => [] }
     $seed[:mappings] << mapping
-    Record.new(-$seed[:mappings].size)
+    # The mapping itself is its id, so MappingField.create(mapping_id: mapping1.id) gets it back.
+    Record.new(mapping)
   end
 
   singleton_class.alias_method :create!, :create
 end
 
 class MappingField
-  # mapping_id is either a Mapping created above (negative id) or, in kits
-  # exported with older scripts, an id from the source instance. In that case
-  # the field belongs to the latest mapping.
+  # mapping_id is either a Mapping created above or, in kits exported with
+  # older scripts, a number from the source instance. In that case the field
+  # belongs to the latest mapping.
   def self.create(mapping_id:, source_field:, destination_field:, content:)
-    mapping = mapping_id.negative? ? $seed[:mappings][-mapping_id - 1] : $seed[:mappings].last
+    mapping = mapping_id.is_a?(Hash) ? mapping_id : $seed[:mappings].last
     mapping['fields'] << { 'source_field' => source_field, 'destination_field' => destination_field, 'content' => content }
   end
 
