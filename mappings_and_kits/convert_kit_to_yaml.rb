@@ -38,11 +38,7 @@
 # This creates <old_kit>-yaml.zip (or <new_kit.zip>), ready to upload in
 # Templates > Kit Upload. Files other than the .rb seeds are copied unchanged.
 #
-# Requires a Dradis Pro version that imports YAML kits.
-
-unless defined?(Dradis::Pro::Rules::Rule::YAML_TYPES) && ReportTemplateProperties.method_defined?(:to_kit_yaml)
-  abort 'This Dradis version does not support YAML kits. Upgrade Dradis before converting kits.'
-end
+# Requires a Dradis Pro >=5.6.0
 
 # Stand-ins for the classes the seed files call. Seed files are loaded inside
 # this module, so `Mapping`, `Dradis::Pro::Rules::...` etc. resolve to these
@@ -144,7 +140,13 @@ end
 # Builds the template properties YAML with the same code Dradis uses when
 # downloading a kit (ReportTemplateProperties#to_kit_yaml).
 def template_properties_yaml(options, template_file)
-  options = { content_block_fields: {}, document_properties: [], evidence_fields: [], issue_fields: [] }.merge(symbol_values_to_strings(options))
+  defaults = {
+    content_block_fields: {},
+    document_properties: [],
+    evidence_fields: [],
+    issue_fields: []
+  }
+  options = defaults.merge(symbol_values_to_strings(options))
   options[:sort_fields] ||= [options[:sort_field]].compact
   options.delete(:sort_field)
   # Older kits stored Text fields with allowed values as type 'string'; Dradis
@@ -153,6 +155,23 @@ def template_properties_yaml(options, template_file)
   attrs = ReportTemplateProperties.send(:convert_legacy_string_fields, options.except(:definition_file))
 
   ReportTemplateProperties.new(attrs.merge(template_file: template_file)).to_kit_yaml
+end
+
+# Lists the seed files that are about to run and asks the user to confirm.
+def confirm_running?(seeds)
+  puts <<~WARNING
+    WARNING: this script runs the following Ruby files from the kit:
+
+    #{seeds.map { |name| "  #{name}" }.join("\n")}
+
+    Ruby files can run any code on this machine. Only continue if you trust
+    this kit, e.g. your own team built it.
+
+  WARNING
+  print "Type 'yes' to continue: "
+  $stdout.flush
+
+  $stdin.gets&.strip == 'yes'
 end
 
 # Runs one seed file and returns its YAML.
@@ -201,18 +220,7 @@ Dir.mktmpdir do |dir|
     seeds = zip.entries.map(&:name).grep(/\.rb\z/)
     abort "No .rb files found in #{input}; nothing to convert." if seeds.empty?
 
-    puts <<~WARNING
-      WARNING: this script runs the following Ruby files from the kit:
-
-      #{seeds.map { |name| "  #{name}" }.join("\n")}
-
-      Ruby files can run any code on this machine. Only continue if you trust
-      this kit, e.g. your own team built it.
-
-    WARNING
-    print "Type 'yes' to continue: "
-    $stdout.flush
-    abort 'Conversion cancelled.' unless $stdin.gets&.strip == 'yes'
+    abort 'Conversion cancelled.' unless confirm_running?(seeds)
 
     seeds.each do |name|
       yaml = convert_seed(dir, name)
