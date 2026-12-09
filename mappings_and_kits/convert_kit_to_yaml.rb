@@ -126,17 +126,6 @@ end
 
 REPORT_SEED = %r{\Akit/templates/reports/(excel|html_export|word)/([^/]+)\.rb\z}
 
-# Hand-written seeds sometimes use symbols (`type: :string`), which
-# YAML.safe_load rejects. Keys stay as they are.
-def symbol_values_to_strings(value)
-  case value
-  when Hash then value.transform_values { |v| symbol_values_to_strings(v) }
-  when Array then value.map { |v| symbol_values_to_strings(v) }
-  when Symbol then value.to_s
-  else value
-  end
-end
-
 # Builds the template properties YAML with the same code Dradis uses when
 # downloading a kit (ReportTemplateProperties#to_kit_yaml).
 def template_properties_yaml(options, template_file)
@@ -146,7 +135,7 @@ def template_properties_yaml(options, template_file)
     evidence_fields: [],
     issue_fields: []
   }
-  options = defaults.merge(symbol_values_to_strings(options))
+  options = defaults.merge(options)
   options[:sort_fields] ||= [options[:sort_field]].compact
   options.delete(:sort_field)
   # Older kits stored Text fields with allowed values as type 'string'; Dradis
