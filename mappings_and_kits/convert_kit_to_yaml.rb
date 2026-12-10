@@ -52,13 +52,26 @@ module KitSeeds
 
   def self.data = @data
 
+  # The kit's report template files, keyed by template title. Filled in while
+  # converting the template properties seeds, before the mappings seed runs.
+  def self.templates_by_title = @templates_by_title ||= Hash.new { |hash, title| hash[title] = [] }
+
   class ReportTemplateProperties
     def self.create_from_hash!(options) = KitSeeds.data[:rtp] = options
 
-    # Mappings find their template by title, which defaults to the template
-    # file name without its extension.
+    # Dradis attaches imported mappings to the template with the same file
+    # name, so a lookup by title is turned into that template's file name.
     def self.find_by(title: nil, template_file: nil)
-      KitSeeds.data[:rtp_title] = title || File.basename(template_file, '.*')
+      files =
+        if template_file
+          KitSeeds.templates_by_title.values.flatten & [template_file]
+        else
+          KitSeeds.templates_by_title.fetch(title, [])
+        end
+      raise "no report template in the kit matches #{template_file || title}" if files.empty?
+      raise "more than one report template in the kit has the title #{title}" if files.size > 1
+
+      KitSeeds.data[:template_file] = files.first
       Record.new(0)
     end
 
@@ -67,8 +80,8 @@ module KitSeeds
 
   class Mapping
     def self.create(component:, source:, **)
-      rtp_title = KitSeeds.data[:rtp_title] || raise('Mapping.create called before looking up its report template')
-      mapping = { 'rtp_title' => rtp_title, 'component' => component.to_s, 'source' => source.to_s, 'fields' => [] }
+      template_file = KitSeeds.data[:template_file] || raise('Mapping.create called before looking up its report template')
+      mapping = { 'template_file' => template_file, 'component' => component.to_s, 'source' => source.to_s, 'fields' => [] }
       KitSeeds.data[:mappings] << mapping
       # The mapping itself is its id, so MappingField.create(mapping_id: mapping1.id) gets it back.
       Record.new(mapping)
@@ -177,7 +190,12 @@ def convert_seed(dir, name)
     template = Dir[File.join(dir, 'kit', 'templates', 'reports', plugin, "#{basename}.*")].reject { |f| f.end_with?('.rb') }.first
     raise 'the report template file it belongs to is missing from the kit' unless template
 
-    template_properties_yaml(options, File.basename(template))
+    template_file = File.basename(template)
+    # Dradis titles a template after its file name when the seed sets no title.
+    title = options[:title].presence || File.basename(template_file, '.*')
+    KitSeeds.templates_by_title[title] << template_file
+
+    template_properties_yaml(options, template_file)
   else
     raise 'not a kit seed file; remove it from the kit or convert it by hand'
   end
@@ -211,6 +229,8 @@ Dir.mktmpdir do |dir|
 
     abort 'Conversion cancelled.' unless confirm_running?(seeds)
 
+    # Mappings name their template, so convert the template properties first.
+    seeds = seeds.partition { |name| name != 'kit/mappings_seed.rb' }.flatten
     seeds.each do |name|
       yaml = convert_seed(dir, name)
       YAML.safe_load(yaml) # Dradis reads kits with safe_load
