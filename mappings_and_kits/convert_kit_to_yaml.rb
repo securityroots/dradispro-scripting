@@ -114,9 +114,9 @@ module KitSeeds
 
   # One stand-in per Rules Engine class that kits can create, taken from the
   # list Dradis accepts when importing rules_seed.yml.
-  Dradis::Pro::Rules::Rule::YAML_TYPES.each do |kind, types|
-    types.each do |type, class_name|
-      *namespaces, class_basename = class_name.split('::')
+  Dradis::Pro::Rules::Rule::Yaml::TYPES.each do |kind, types|
+    types.each do |type, definition|
+      *namespaces, class_basename = definition[:class].split('::')
       parent = namespaces.inject(self) do |mod, ns|
         mod.const_defined?(ns, false) ? mod.const_get(ns, false) : mod.const_set(ns, Module.new)
       end
@@ -128,7 +128,12 @@ module KitSeeds
             (KitSeeds.data[:rules] << { 'name' => name, 'type' => type }).last
           else
             item = { 'type' => type }
-            item['properties'] = properties.deep_stringify_keys.transform_values { |v| v.is_a?(Symbol) ? v.to_s : v } if properties.present?
+            properties = properties.deep_stringify_keys.transform_values { |v| v.is_a?(Symbol) ? v.to_s : v }
+            # Dradis rejects the whole rules seed if a property isn't one it knows.
+            unknown = properties.keys - definition[:properties]
+            raise "#{class_basename} has properties Dradis doesn't support: #{unknown.join(', ')}" if unknown.any?
+
+            item['properties'] = properties if properties.present?
             (rule["#{kind}s"] ||= []) << item
           end
         end
