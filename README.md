@@ -61,6 +61,7 @@ $ RAILS_ENV=production bundle exec rails runner find_xss.rb
     * `issuelib_usage_report.rb` - Lists projects associated with each used IssueLibrary entry
     * `update_issuelib_entries.rb` - Find/replace and add fields to your IssueLibrary entries
 * `mappings_and_kits`
+    * `convert_kit_to_yaml.rb` - Convert a kit with Ruby (`.rb`) seed files to the YAML kit format required by newer Dradis versions. It runs the kit's `.rb` files, so only convert kits you trust
     * `copy_mappings.rb` - Copy all mappings from one report template to another
     * `export_all_mappings.rb` - Export the Mapping and MappingFields from all report template the kit format
     * `export_kit_config.rb` - Export the mappings and RTPs for kit format
